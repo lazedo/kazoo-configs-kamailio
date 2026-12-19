@@ -39,6 +39,10 @@ CFG_FILE=${KAMAILIO_CONFIG:-/etc/kazoo/kamailio/kamailio.cfg}
 CFG_DIR=$(dirname ${CFG_FILE})
 export DB_SCRIPT_DIR=${KAMAILIO_DB_SCRIPT_DIR:-${CFG_DIR}/db_scripts}
 export DB_LOCATION=${KAMAILIO_DB_LOCATION:-/etc/kazoo/kamailio/db}
+# where a copy of kazoo.db outlives DB_LOCATION, for one that does not (a pod's
+# tmpfs): restored before the start, saved once kamailio has stopped. Unset,
+# there is no copy and the script execs kamailio
+DB_BACKUP_LOCATION=${KAMAILIO_DB_BACKUP_LOCATION:-}
 export KAMAILIO_SHARE_DIR=${KAMAILIO_SHARE_DIR:-/usr/share/kamailio}
 export HOME=${KAMAILIO_HOME:-/var/run/kamailio}
 RAM_DISK_SIZE=${RAM_DISK_SIZE:-256m}
@@ -98,12 +102,16 @@ if test "$DUMP_CORE" = "yes" ; then
 fi
 
 prepare() {
+    # a stop that comes in before run_then_save has its trap: nothing to save
+    # yet, and as pid 1 the script would ignore the signal without a trap
+    [ -n "${DB_BACKUP_LOCATION}" ] && trap 'exit 143' TERM INT
     mkdir -p /var/run/kamailio
     change_owner /var/run/kamailio
     if [ -e ${PID_FILE} ]; then
         rm -rf ${PID_FILE}
     fi
     ram_disk
+    restore_db
     ensure_db
     RETVAL=$?
 }
@@ -198,6 +206,104 @@ ensure_db() {
     change_owner ${DB_LOCATION}
 }
 
+# copy_db <from> <to> [<address> <new address>]: SQLite's own backup, which
+# reads a consistent snapshot of a db in use and includes what is still in its
+# write-ahead log. The copy takes the place of <to> only once it passes an
+# integrity check, so a copy cut short never replaces a good one.
+copy_db() {
+    local from=$1 to=$2
+    rm -f ${to}.new ${to}.new-wal ${to}.new-shm
+    if KazooDB -db ${from} ".timeout 5000" ".backup ${to}.new" \
+       && move_sockets ${to}.new $3 $4 \
+       && [ "$(KazooDB -db ${to}.new "pragma quick_check; select count(*) > 0 from version;" 2> /dev/null)" == $'ok\n1' ] \
+       && sync ${to}.new; then
+        # the write-ahead log of the db being replaced would be replayed on the new one
+        rm -f ${to}-wal ${to}-shm
+        mv -f ${to}.new ${to}
+        return $?
+    fi
+    rm -f ${to}.new ${to}.new-wal ${to}.new-shm
+    return 1
+}
+
+# move_sockets <db> [<address> <new address>]: kamailio sends to a contact from
+# the socket it registered through, udp:<address>:<port>, and the port tells
+# its listeners apart. The kamailio that restores the db has another address
+# (a new pod always does), would not find the socket and would send from its
+# default one, which a phone behind nat does not let in. So the copy holds
+# MY_LOCAL_IP in the place of the address, and the restore puts the new one in.
+move_sockets() {
+    [ -n "$2" ] || return 0
+    KazooDB -db $1 > /dev/null << SQL
+update location set socket = replace(socket, ':$2:', ':$3:') where socket like 'udp:$2:%';
+update active_watchers set socket_info = replace(socket_info, ':$2:', ':$3:') where socket_info like 'udp:$2:%';
+SQL
+    return 0
+}
+
+# a db already in DB_LOCATION is newer than the copy: kamailio was restarted
+# with it in place (the container alone, in the same pod)
+restore_db() {
+    local moved=
+    if [ -z "${DB_BACKUP_LOCATION}" ] || [ -f ${DB_LOCATION}/kazoo.db ]; then
+        return 0
+    fi
+    if [ ! -f ${DB_BACKUP_LOCATION}/kazoo.db ]; then
+        echo "no saved db in ${DB_BACKUP_LOCATION}, starting with a new one"
+        return 0
+    fi
+    mkdir -p ${DB_LOCATION}
+    is_ipaddress ${MY_LOCAL_IP} && moved="MY_LOCAL_IP ${MY_LOCAL_IP}"
+    if copy_db ${DB_BACKUP_LOCATION}/kazoo.db ${DB_LOCATION}/kazoo.db ${moved}; then
+        echo "restored the db saved in ${DB_BACKUP_LOCATION}"
+    else
+        echo "WARNING: the db saved in ${DB_BACKUP_LOCATION} can't be used, starting with a new one"
+    fi
+}
+
+save_db() {
+    local moved=
+    if [ -z "${DB_BACKUP_LOCATION}" ] || [ ! -f ${DB_LOCATION}/kazoo.db ]; then
+        return 0
+    fi
+    mkdir -p ${DB_BACKUP_LOCATION}
+    is_ipaddress ${MY_LOCAL_IP} && moved="${MY_LOCAL_IP} MY_LOCAL_IP"
+    if copy_db ${DB_LOCATION}/kazoo.db ${DB_BACKUP_LOCATION}/kazoo.db ${moved}; then
+        echo "saved the db to ${DB_BACKUP_LOCATION}"
+    else
+        echo "ERROR: couldn't save the db to ${DB_BACKUP_LOCATION}, the previous copy stays there"
+    fi
+}
+
+# runs kamailio as a child, so that there is still a script to save the db when
+# it stops (exec leaves none). SIGTERM is passed on to kamailio, whose shutdown
+# writes the registrations it still holds, and the db is saved once it is gone.
+# Not when it dies on its own: DB_LOCATION still has the db for the next start.
+# The exit status is kamailio's.
+run_then_save() {
+    local pid= status=0 again stopping=0 interrupted=0
+    trap 'stopping=1; interrupted=1; [ -n "${pid}" ] && kill -TERM ${pid} 2> /dev/null' TERM INT
+    "$@" &
+    pid=$!
+    # a signal that came in before the pid was known
+    [ ${stopping} -eq 1 ] && kill -TERM ${pid} 2> /dev/null
+    while :; do
+        interrupted=0
+        wait ${pid}
+        status=$?
+        [ ${interrupted} -eq 0 ] && break
+        # the signal ended the wait, or came as kamailio was already gone
+        kill -0 ${pid} 2> /dev/null && continue
+        wait ${pid} 2> /dev/null
+        again=$?
+        [ ${again} -ne 127 ] && status=${again}
+        break
+    done
+    echo "kamailio exited with status ${status}"
+    [ ${stopping} -eq 1 ] && save_db
+    exit ${status}
+}
+
 ram_disk_enabled() {
     
     grep -e "enable_ram_disk = true" ${CFG_DIR}/local.cfg &> /dev/null
@@ -270,9 +376,16 @@ start() {
 
     if [ "$(whoami)" == "${USER}" ]; then
         set -- ${BIN_FILE} -f ${CFG_FILE} -m ${SHM_MEMORY} -M ${PKG_MEMORY} ${EXTRA_OPTIONS} "$@"
+        if [ -n "${DB_BACKUP_LOCATION}" ]; then
+            echo "running: $@"
+            run_then_save "$@"
+        fi
         echo "running: exec $@"
         exec "$@"
     else
+        if [ -n "${DB_BACKUP_LOCATION}" ]; then
+            echo "WARNING: the db is only saved when this script runs as ${USER}"
+        fi
         set -- ${BIN_FILE} -f ${CFG_FILE} -m ${SHM_MEMORY} -M ${PKG_MEMORY} -u ${USER} -g ${GROUP} ${EXTRA_OPTIONS} "$@"
         echo "running -s /bin/bash runuser ${USER} -c $*"
         runuser -s /bin/bash ${USER} -c "$*"
